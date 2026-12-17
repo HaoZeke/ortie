@@ -29,9 +29,12 @@ panic = "abort"
 pimalaya-cli = { version = "0.1", default-features = false, features = ["build"] }
 
 [dev-dependencies]
+toml = "0.8"
 env_logger = "0.11"
 rustls = "0.23"
 rustls-platform-verifier = "0.7"
+serde_json = "1"
+tempfile = "3"
 
 [dependencies]
 anyhow = "1"

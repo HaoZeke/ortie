@@ -1,7 +1,5 @@
 //! `token refresh` subcommand: refresh the current access token.
 
-use std::time::Duration;
-
 use anyhow::{Result, anyhow, bail};
 use clap::Parser;
 use humantime::format_duration;
@@ -11,15 +9,15 @@ use secrecy::SecretBox;
 
 use pimalaya_config::secret::Secret;
 
-use io_oauth::{
-    client::Oauth20ClientStd,
-    rfc6749::{
-        issue_access_token::Oauth20AccessTokenSuccessParams,
-        refresh_access_token::Oauth20AccessTokenRefreshParams,
-    },
+use io_oauth::rfc6749::{
+    issue_access_token::Oauth20AccessTokenSuccessParams,
+    refresh_access_token::Oauth20AccessTokenRefreshParams,
 };
 
-use crate::account::{Account, duration_from_expires_in};
+use crate::{
+    account::{Account, duration_from_expires_in},
+    guard::{self, connect_oauth},
+};
 
 /// Refresh the current access token.
 ///
@@ -33,7 +31,7 @@ pub struct TokenRefreshCommand;
 impl TokenRefreshCommand {
     /// Reads the stored refresh token, exchanges it for a fresh
     /// access token and reports the new expiry.
-    pub fn execute(self, printer: &mut impl Printer, mut account: Account) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, account: Account) -> Result<()> {
         let token = account.read_from_storage()?;
 
         let Some(refresh_token) = token.refresh_token else {
@@ -58,7 +56,7 @@ impl TokenRefreshCommand {
     /// the outcome (keeping the previous refresh token when the
     /// server omits a rotated one) and fires the on-refresh hooks.
     pub fn refresh(
-        mut account: Account,
+        account: Account,
         refresh_token: SecretBox<str>,
     ) -> Result<Oauth20AccessTokenSuccessParams> {
         let Some(token_endpoint) = account.token_endpoint.clone() else {
@@ -67,8 +65,8 @@ impl TokenRefreshCommand {
 
         let client_secret = account.client_secret.clone().map(Secret::get).transpose()?;
 
-        let mut client =
-            Oauth20ClientStd::connect(token_endpoint, &account.tls, account.client_id.clone())?;
+        guard::ensure_oauth_endpoint(&token_endpoint)?;
+        let mut client = connect_oauth(&token_endpoint, &account.tls, account.client_id.clone())?;
         client.client_secret = client_secret;
 
         let res = client.refresh_access_token(Oauth20AccessTokenRefreshParams {

@@ -35,7 +35,7 @@ pub struct TokenShowCommand {
 impl TokenShowCommand {
     /// Reads the token from storage, refreshing it first when expired
     /// and auto-refresh is requested, then prints it raw.
-    pub fn execute(self, printer: &mut impl Printer, mut account: Account) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, account: Account) -> Result<()> {
         let mut token = account.read_from_storage()?;
 
         if (self.auto_refresh || account.auto_refresh)
@@ -63,12 +63,10 @@ fn is_expired(issued_at: Option<u64>, expires_in: Option<usize>) -> bool {
         return false;
     };
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    issued_at + expires_in as u64 <= now + EXPIRY_SKEW_SECS
+    let Some(lifetime) = u64::try_from(expires_in).ok() else { return false; };
+    let Some(deadline) = issued_at.checked_add(lifetime) else { return false; };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    deadline <= now.saturating_add(EXPIRY_SKEW_SECS)
 }
 
 /// Printable raw access token, exposed for piping.
@@ -91,5 +89,16 @@ impl fmt::Debug for AccessToken<'_> {
 impl fmt::Display for AccessToken<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.access_token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_expired_does_not_panic_on_overflow() {
+        assert!(!is_expired(Some(u64::MAX), Some(usize::MAX)));
+        assert!(is_expired(Some(1), Some(1)));
     }
 }

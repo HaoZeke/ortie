@@ -495,3 +495,58 @@ storage.write.command = ["tee", "{t}"]
     );
     assert!(!combined.contains("auth-code-must-not-leak"), "{combined}");
 }
+
+fn code_account(token_ep: &str, auth_ep: &str) -> (TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let token = dir.path().join("t.json");
+    std::fs::write(&token, b"").unwrap();
+    let config = dir.path().join("c.toml");
+    std::fs::write(&config, format!(
+        "[accounts.ac]\ndefault = true\nclient-id = \"c\"\ngrant = \"authorization-code\"\npkce = false\nendpoints.authorization = \"{auth_ep}\"\nendpoints.token = \"{token_ep}\"\nendpoints.redirection = \"http://127.0.0.1/cb\"\nstorage.read.command = [\"cat\", \"{t}\"]\nstorage.write.command = [\"tee\", \"{t}\"]\n",
+        t = token.display()
+    )).unwrap();
+    (dir, config)
+}
+
+#[test]
+fn auth_resume_requires_state_and_does_not_call_token() {
+    let (addr, polls, _h) = start_mock();
+    let (_dir, config) = code_account(&format!("http://{addr}/token"), &format!("http://{addr}/authorize"));
+    let out = Command::new(env!("CARGO_BIN_EXE_ortie")).args(["-c", config.to_str().unwrap(), "auth", "resume", "http://127.0.0.1/cb?code=must-not-leak&state=s"]).output().unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success());
+    assert!(combined.contains("--state"), "{combined}");
+    assert!(!combined.contains("must-not-leak"), "{combined}");
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn auth_resume_rejects_cleartext_remote_token_endpoint() {
+    let (_dir, config) = code_account("http://accounts.example/token", "https://accounts.example/authorize");
+    let out = Command::new(env!("CARGO_BIN_EXE_ortie")).args(["-c", config.to_str().unwrap(), "auth", "resume", "--state", "s", "http://127.0.0.1/cb?code=must-not-leak&state=s"]).output().unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success());
+    assert!(combined.contains("HTTPS"), "{combined}");
+    assert!(!combined.contains("must-not-leak"), "{combined}");
+}
+
+#[test]
+fn auth_resume_rejects_redirect_mismatch_without_leaking_code() {
+    let (addr, polls, _h) = start_mock();
+    let (_dir, config) = code_account(&format!("http://{addr}/token"), &format!("http://{addr}/authorize"));
+    let out = Command::new(env!("CARGO_BIN_EXE_ortie")).args(["-c", config.to_str().unwrap(), "auth", "resume", "--state", "s", "http://evil.example/cb?code=must-not-leak&state=s"]).output().unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success());
+    assert!(combined.contains("does not match") || combined.contains("redirection"), "{combined}");
+    assert!(!combined.contains("must-not-leak"), "{combined}");
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn auth_get_rejects_cleartext_remote_authorization_endpoint() {
+    let (_dir, config) = code_account("https://accounts.example/token", "http://accounts.example/authorize");
+    let out = Command::new(env!("CARGO_BIN_EXE_ortie")).args(["-c", config.to_str().unwrap(), "--json", "auth", "get"]).output().unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success());
+    assert!(combined.contains("HTTPS"), "{combined}");
+}

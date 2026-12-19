@@ -25,7 +25,7 @@ pub struct TokenInspectCommand;
 
 impl TokenInspectCommand {
     /// Reads the token from storage and prints its metadata.
-    pub fn execute(self, printer: &mut impl Printer, mut account: Account) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, account: Account) -> Result<()> {
         let response = account.read_from_storage()?;
         printer.out(Report::from_params(response))
     }
@@ -82,10 +82,12 @@ impl fmt::Display for Report {
                 write!(f, "Expired: unknown")?;
             }
             Some(exp) => {
+                let lifetime = u64::try_from(exp).unwrap_or(u64::MAX);
                 let remaining = match (self.issued_at, now_epoch) {
-                    (Some(issued_at), Some(now)) => (issued_at + exp as u64).saturating_sub(now),
-                    _ => exp as u64,
-                };
+                    (Some(issued_at), Some(now)) => issued_at.saturating_add(lifetime).saturating_sub(now),
+                    _ => lifetime,
+                }
+                .min(u64::MAX / 1_000_000_000);
                 writeln!(f)?;
                 if remaining == 0 {
                     write!(f, "Expired: true")?;
@@ -130,5 +132,17 @@ mod tests {
         assert!(!json.contains("access_token"));
         assert!(!json.contains("refresh_token"));
         assert!(json.contains("with-refresh-token"));
+    }
+
+    #[test]
+    fn report_display_does_not_panic_on_huge_expiry() {
+        let report = Report {
+            token_type: "Bearer".into(),
+            issued_at: Some(u64::MAX),
+            expires_in: Some(usize::MAX),
+            with_refresh_token: false,
+            scope: None,
+        };
+        assert!(report.to_string().contains("Token type"));
     }
 }

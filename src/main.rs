@@ -61,6 +61,7 @@
 
 mod account;
 mod auth;
+mod guard;
 mod cli;
 mod config;
 mod token;

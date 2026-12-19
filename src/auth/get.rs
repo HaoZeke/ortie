@@ -5,7 +5,8 @@ use std::{
     collections::BTreeSet,
     fmt,
     io::{IsTerminal, stdout},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -20,10 +21,10 @@ use serde::{
     Deserialize, Serialize, Serializer,
     de::value::{Error, StringDeserializer},
 };
-use url::{Host, Url};
+use url::Url;
 
 use io_oauth::{
-    client::{Oauth20ClientStd, Oauth20ClientStdError, await_redirect},
+    client::Oauth20ClientStdError,
     rfc6749::{
         auth_request::Oauth20AuthRequestParams,
         issue_access_token::{
@@ -35,13 +36,17 @@ use io_oauth::{
     rfc7636::pkce::{
         Oauth20PkceCodeChallenge, Oauth20PkceCodeChallengeMethod, Oauth20PkceCodeVerifier,
     },
-    rfc8628::auth::{Oauth20DeviceAuthRequestParams, Oauth20DeviceAuthSuccessParams},
+    rfc8628::{
+        auth::{Oauth20DeviceAuthRequestParams, Oauth20DeviceAuthSuccessParams},
+        token::Oauth20DeviceAccessTokenRequestParams,
+    },
 };
 
 use crate::{
     account::{Account, duration_from_expires_in},
     auth::resume::AuthResumeCommand,
     config::{GrantConfig, PkceConfig},
+    guard::{self, bump_poll_interval, clamp_device_timing, connect_oauth},
 };
 
 /// Initiate a new OAuth 2.0 grant from scratch.
@@ -79,8 +84,11 @@ impl AuthGetCommand {
             PkceConfig::Off => None,
         };
 
-        let redirect_uri = account.redirection()?;
-
+        guard::ensure_oauth_endpoint(authorization_endpoint)?;
+        let capture = interactive && !printer.is_json();
+        let bound = account.bind_redirection(capture)?;
+        let redirect_uri = bound.url;
+        let endpoint = guard::strip_reserved_query(authorization_endpoint);
         let auth_uri = Oauth20AuthRequestParams {
             client_id: account.client_id.as_str().into(),
             redirect_uri: Some(Cow::from(redirect_uri.as_str())),
@@ -90,10 +98,11 @@ impl AuthGetCommand {
             extras: account
                 .extras
                 .iter()
+                .filter(|(key, _)| !guard::is_reserved_auth_param(key))
                 .map(|(key, value)| (key.as_str().into(), value.as_str().into()))
                 .collect(),
         }
-        .build_url(authorization_endpoint);
+        .build_url(&endpoint);
 
         let authorization_uri = AuthorizationUri {
             authorization_uri: &auth_uri,
@@ -113,7 +122,11 @@ impl AuthGetCommand {
 
             if !printer.is_json() {
                 println!();
-                print_manual_resume(&state, pkce_code_challenge.as_ref().map(|c| &c.verifier));
+                print_manual_resume(
+                    &state,
+                    pkce_code_challenge.as_ref().map(|c| &c.verifier),
+                    &redirect_uri,
+                );
             }
 
             return Ok(());
@@ -121,11 +134,14 @@ impl AuthGetCommand {
 
         println!("{authorization_uri}");
 
-        if interactive && let Err(err) = open::that(auth_uri.as_str()) {
-            println!("Cannot open your browser ({err})");
-
-            let msg = "Click on the link to manually start the authorization process";
-            println!("{msg}: {auth_uri}");
+        if guard::browser_url_allowed(auth_uri.as_str()) {
+            if let Err(err) = open::that(auth_uri.as_str()) {
+                println!("Cannot open your browser ({err})");
+                println!("Click on the link to manually start the authorization process: {auth_uri}");
+            }
+        } else {
+            println!("Refusing to open a non-HTTPS authorization URI.");
+            println!("Click on the link to manually start the authorization process: {auth_uri}");
         }
 
         // A redirection the local listener cannot bind (a reverse-DNS
@@ -133,29 +149,32 @@ impl AuthGetCommand {
         // mandates) dead-ends in the browser: hand off to a manual
         // `auth resume` rather than binding a listener that would fail
         // on the unknown scheme (no host, no inferable port).
-        if !is_loopback_redirect(&redirect_uri) {
+        let Some(listener) = bound.listener else {
             println!();
             println!(
                 "Ortie cannot capture the redirection {} automatically.",
                 redirect_uri.as_str(),
             );
-            print_manual_resume(&state, pkce_code_challenge.as_ref().map(|c| &c.verifier));
-
+            print_manual_resume(
+                &state,
+                pkce_code_challenge.as_ref().map(|c| &c.verifier),
+                &redirect_uri,
+            );
             return Ok(());
-        }
+        };
 
-        println!("Wait for redirection…");
+        println!("Wait for redirection...");
 
-        let redirected_uri = match await_redirect(&redirect_uri) {
+        let redirected_uri = match guard::accept_loopback_redirect(listener, &redirect_uri) {
             Ok(redirected_uri) => redirected_uri,
-            // The listener could not bind or accept (a privileged or
-            // taken port, a closed browser): fall back to the manual
-            // flow instead of aborting the whole grant.
             Err(err) => {
                 println!();
                 println!("Ortie could not capture the redirection automatically ({err}).");
-                print_manual_resume(&state, pkce_code_challenge.as_ref().map(|c| &c.verifier));
-
+                print_manual_resume(
+                    &state,
+                    pkce_code_challenge.as_ref().map(|c| &c.verifier),
+                    &redirect_uri,
+                );
                 return Ok(());
             }
         };
@@ -166,7 +185,7 @@ impl AuthGetCommand {
             pkce: pkce_code_challenge.map(|pkce| {
                 String::from_utf8_lossy(pkce.verifier.expose()).into_owned()
             }),
-            redirect_uri: Some(redirect_uri.into_owned()),
+            redirect_uri: Some(redirect_uri),
         };
 
         cmd.execute(printer, account)
@@ -178,22 +197,29 @@ impl AuthGetCommand {
 /// verifier. Used whenever the local listener cannot capture the
 /// redirect: a non-interactive shell, a private-use redirection
 /// scheme, or a listener that failed to bind.
-fn print_manual_resume(state: &Oauth20State, pkce: Option<&Oauth20PkceCodeVerifier>) {
+fn print_manual_resume(
+    state: &Oauth20State,
+    pkce: Option<&Oauth20PkceCodeVerifier>,
+    redirect_uri: &Url,
+) {
     let state = shell_single_quote(&String::from_utf8_lossy(state.expose()));
-
+    let redirect_uri = shell_single_quote(redirect_uri.as_str());
     println!(
         "Once authorized, copy the URL your browser was redirected to, \
 	 then run the resume subcommand:"
     );
     println!();
-
     match pkce {
         Some(verifier) => {
             let verifier = shell_single_quote(&String::from_utf8_lossy(verifier.expose()));
-            println!("> ortie auth resume --state {state} --pkce {verifier} <REDIRECTED_URI>");
+            println!(
+                "> ortie auth resume --state {state} --pkce {verifier} --redirect-uri {redirect_uri} <REDIRECTED_URI>"
+            );
         }
         None => {
-            println!("> ortie auth resume <REDIRECTED_URI> --state {state}");
+            println!(
+                "> ortie auth resume --state {state} --redirect-uri {redirect_uri} <REDIRECTED_URI>"
+            );
         }
     }
 }
@@ -204,16 +230,9 @@ fn print_manual_resume(state: &Oauth20State, pkce: Option<&Oauth20PkceCodeVerifi
 /// reverse-DNS private-use scheme, as Fastmail's dynamic registration
 /// mandates, or a remote host) dead-ends in the browser, so the flow
 /// finishes by hand through `auth resume`.
+#[cfg(test)]
 fn is_loopback_redirect(uri: &Url) -> bool {
-    let http_scheme = matches!(uri.scheme(), "http" | "https");
-    let loopback_host = match uri.host() {
-        Some(Host::Domain(domain)) => domain == "localhost",
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
-
-    http_scheme && loopback_host
+    guard::is_http_loopback(uri)
 }
 
 /// Printable outcome of the flow initiation: the authorization URI
@@ -283,17 +302,15 @@ fn execute_device(printer: &mut impl Printer, mut account: Account) -> Result<()
     };
 
     let interactive = stdout().is_terminal();
+    guard::ensure_oauth_endpoint(&device_endpoint)?;
+    guard::ensure_oauth_endpoint(&token_endpoint)?;
     let params = Oauth20DeviceAuthRequestParams {
         client_id: account.client_id.as_str().into(),
         scope: BTreeSet::from_iter(account.scopes.iter().map(|s| Cow::from(s.as_str()))),
     };
 
     let client_secret = account.client_secret.clone().map(Secret::get).transpose()?;
-    let mut device_client = Oauth20ClientStd::connect(
-        device_endpoint.clone(),
-        &account.tls,
-        account.client_id.clone(),
-    )?;
+    let mut device_client = connect_oauth(&device_endpoint, &account.tls, account.client_id.clone())?;
     device_client.client_secret = client_secret;
 
     let device = match device_client.request_device_auth(&device_endpoint, params)? {
@@ -339,11 +356,16 @@ fn execute_device(printer: &mut impl Printer, mut account: Account) -> Result<()
         .verification_uri_complete
         .as_deref()
         .unwrap_or(device.verification_uri.as_str());
-    if let Err(err) = open::that(open_uri) {
-        println!("Cannot open your browser ({err})");
+    if guard::browser_url_allowed(open_uri) {
+        if let Err(err) = open::that(open_uri) {
+            println!("Cannot open your browser ({err})");
+            println!("Open {open_uri} and enter the code {}", device.user_code);
+        }
+    } else {
+        println!("Refusing to open a non-HTTPS verification URI.");
         println!("Open {open_uri} and enter the code {}", device.user_code);
     }
-    println!("Waiting for authorization…");
+    println!("Waiting for authorization...");
     complete_device_token_poll(printer, &mut account, &token_endpoint, &device)
 }
 
@@ -354,35 +376,48 @@ pub(crate) fn complete_device_token_poll(
     device: &Oauth20DeviceAuthSuccessParams,
 ) -> Result<()> {
     let client_secret = account.client_secret.clone().map(Secret::get).transpose()?;
-    let mut client = Oauth20ClientStd::connect(
-        token_endpoint.clone(),
-        &account.tls,
-        account.client_id.clone(),
-    )?;
-    client.client_secret = client_secret;
-
-    // Outer Result: transport / client-side; inner Result: OAuth body.
-    // Server expired_token is Ok(Err); local deadline is DeviceCodeExpired.
-    // Both terminal issuance outcomes fire on-issue error hooks.
-    match client.await_device_access_token(&account.tls, device) {
-        Ok(Ok(res)) => report_token_issued(printer, account, &res),
-        Ok(Err(res)) => {
-            debug!("execute issue access token error hook");
-            account.execute_on_issue_error_hook(&res);
-            let err = anyhow!("Issue access token error (code {:?})", res.error);
-            Err(match (res.error_description, res.error_uri) {
-                (None, None) => err,
-                (Some(desc), None) => anyhow!("{desc}").context(err),
-                (None, Some(uri)) => anyhow!("{uri}").context(err),
-                (Some(desc), Some(uri)) => anyhow!("{desc}: {uri}").context(err),
-            })
-        }
-        Err(err) => {
+    let (expires_in, interval_secs) = clamp_device_timing(device.expires_in, device.interval);
+    let deadline = Instant::now() + Duration::from_secs(expires_in);
+    let mut interval = Duration::from_secs(interval_secs);
+    loop {
+        thread::sleep(interval);
+        if Instant::now() >= deadline {
+            let err = Oauth20ClientStdError::DeviceCodeExpired;
             if let Some(params) = device_poll_client_error_hook_params(&err) {
                 debug!("execute issue access token error hook");
                 account.execute_on_issue_error_hook(&params);
             }
-            Err(err.into())
+            return Err(err.into());
+        }
+        let mut client = connect_oauth(token_endpoint, &account.tls, account.client_id.clone())?;
+        client.client_secret = client_secret.clone();
+        match client.request_device_access_token(Oauth20DeviceAccessTokenRequestParams {
+            client_id: account.client_id.as_str().into(),
+            device_code: device.device_code.clone(),
+        }) {
+            Ok(Ok(res)) => return report_token_issued(printer, account, &res),
+            Ok(Err(res)) => match res.error {
+                Oauth20AccessTokenErrorCode::AuthorizationPending => continue,
+                Oauth20AccessTokenErrorCode::SlowDown => interval = bump_poll_interval(interval),
+                _ => {
+                    debug!("execute issue access token error hook");
+                    account.execute_on_issue_error_hook(&res);
+                    let err = anyhow!("Issue access token error (code {:?})", res.error);
+                    return Err(match (res.error_description, res.error_uri) {
+                        (None, None) => err,
+                        (Some(desc), None) => anyhow!("{desc}").context(err),
+                        (None, Some(uri)) => anyhow!("{uri}").context(err),
+                        (Some(desc), Some(uri)) => anyhow!("{desc}: {uri}").context(err),
+                    });
+                }
+            },
+            Err(err) => {
+                if let Some(params) = device_poll_client_error_hook_params(&err) {
+                    debug!("execute issue access token error hook");
+                    account.execute_on_issue_error_hook(&params);
+                }
+                return Err(err.into());
+            }
         }
     }
 }
@@ -559,6 +594,9 @@ mod tests {
         ));
         assert!(!is_loopback_redirect(
             &"https://example.com/callback".parse().unwrap()
+        ));
+        assert!(!is_loopback_redirect(
+            &"https://127.0.0.1/callback".parse().unwrap()
         ));
     }
 }

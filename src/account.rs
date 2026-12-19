@@ -6,7 +6,7 @@
 //! Commands consume `Account` and call the driver methods
 //! (`read_from_storage`, `write_to_storage`,
 //! `execute_on_{issue,refresh}_{success,error}_hook`,
-//! `redirection`) instead of walking the original config tree.
+//! `bind_redirection`) instead of walking the original config tree.
 //!
 //! Storage and hook commands are immutable templates: each invocation
 //! clones program/args/env into a fresh [`Command`] so stdio and env
@@ -17,12 +17,12 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     io::Write,
-    net::TcpListener,
+    net::{Ipv4Addr, TcpListener},
     process::{Command, Stdio},
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 #[cfg(feature = "notify")]
 use humantime::format_duration;
 use log::trace;
@@ -31,7 +31,7 @@ use notify_rust::Notification;
 use pimalaya_config::secret::Secret;
 use pimalaya_stream::tls::Tls;
 use secrecy::ExposeSecret;
-use url::Url;
+use url::{Host, Url};
 
 use io_oauth::rfc6749::issue_access_token::{
     Oauth20AccessTokenErrorCode, Oauth20AccessTokenErrorParams, Oauth20AccessTokenSuccessParams,
@@ -195,20 +195,37 @@ impl From<AccountConfig> for Account {
     }
 }
 
-impl Account {
-    /// Resolve the redirection URI: returns the configured one when
-    /// set, otherwise binds to `127.0.0.1:0` and returns the
-    /// resulting `http://127.0.0.1:<port>` URL.
-    pub fn redirection(&self) -> Result<Cow<'_, Url>> {
-        if let Some(url) = self.redirection_endpoint.as_ref() {
-            return Ok(Cow::Borrowed(url));
-        }
+pub(crate) struct BoundRedirect {
+    pub url: Url,
+    pub listener: Option<TcpListener>,
+}
 
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+fn try_bind_loopback(url: &Url) -> Option<TcpListener> {
+    let port = url.port_or_known_default()?;
+    match url.host()? {
+        Host::Domain(domain) if domain.eq_ignore_ascii_case("localhost") => {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()
+        }
+        Host::Ipv4(ip) if ip.is_loopback() => TcpListener::bind((ip, port)).ok(),
+        Host::Ipv6(ip) if ip.is_loopback() => TcpListener::bind((ip, port)).ok(),
+        _ => None,
+    }
+}
+
+impl Account {
+    /// Redirection URI plus the listener that owns its port when this
+    /// process will capture the callback. Numeric loopback bind only.
+    pub(crate) fn bind_redirection(&self, capture: bool) -> Result<BoundRedirect> {
+        if let Some(url) = self.redirection_endpoint.clone() {
+            let listener = (capture && crate::guard::is_http_loopback(&url))
+                .then(|| try_bind_loopback(&url))
+                .flatten();
+            return Ok(BoundRedirect { url, listener });
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("Bind loopback redirection")?;
         let port = listener.local_addr()?.port();
         let url: Url = format!("http://127.0.0.1:{port}").parse()?;
-
-        Ok(Cow::Owned(url))
+        Ok(BoundRedirect { url, listener: capture.then_some(listener) })
     }
 
     /// Reads the persisted token by running the read storage command
@@ -497,7 +514,7 @@ fn success_hook_env_value<'a>(
 }
 
 /// Resolves an error-hook variable for notify expansion from the server error.
-#[cfg_attr(not(any(test, feature = "notify")), allow(dead_code))]
+#[cfg(feature = "notify")]
 fn error_hook_env_value<'a>(
     key: &str,
     res: &'a Oauth20AccessTokenErrorParams,
@@ -598,6 +615,24 @@ mod tests {
         let cfg: Config = toml::from_str(toml).expect("parse config");
         let (_, account_cfg) = cfg.accounts.into_iter().next().expect("one account");
         Account::from(account_cfg)
+    }
+
+    #[test]
+    fn bind_redirection_keeps_ephemeral_port_open() {
+        let account = account_from_toml(
+            r#"
+            [accounts.a]
+            client-id = "c"
+            endpoints.token = "https://example.com/token"
+            storage.read.command = ["true"]
+            storage.write.command = ["true"]
+            "#,
+        );
+        let bound = account.bind_redirection(true).expect("bind");
+        let port = bound.url.port().expect("port");
+        let listener = bound.listener.expect("held");
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+        drop(listener);
     }
 
     #[test]

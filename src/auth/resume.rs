@@ -16,7 +16,6 @@ use url::Url;
 use pimalaya_config::secret::Secret;
 
 use io_oauth::{
-    client::Oauth20ClientStd,
     rfc6749::{
         access_token_request::Oauth20AccessTokenRequestParams,
         auth_response::{Oauth20AuthParams, Oauth20AuthParamsValidationError},
@@ -29,7 +28,8 @@ use io_oauth::{
 use crate::{
     account::Account,
     auth::get::{complete_device_token_poll, report_token_issued},
-    config::GrantConfig,
+    config::{GrantConfig, PkceConfig},
+    guard::{self, connect_oauth},
 };
 
 /// Resume an existing OAuth 2.0 grant flow.
@@ -114,8 +114,20 @@ impl AuthResumeCommand {
         }
         let redirected_uri =
             Url::parse(input).map_err(|err| anyhow!("Invalid redirected URI: {err}"))?;
+        let registered = self.redirect_uri.as_ref().or(account.redirection_endpoint.as_ref());
+        let redirect_uri = guard::token_request_redirect(registered, &redirected_uri)?;
+        let pkce_verifier = match self.pkce.as_deref() {
+            None => None,
+            Some(raw) => Some(pkce_code_verifier_parser(raw).map_err(|err| anyhow!(err))?),
+        };
+        if account.pkce != PkceConfig::Off && pkce_verifier.is_none() {
+            bail!("This account uses PKCE; pass the code verifier with --pkce");
+        }
+        let Some(expected_state) = self.state.as_ref() else {
+            bail!("Authorization resume requires the --state value from auth get");
+        };
 
-        let code = match Oauth20AuthParams::from(&redirected_uri).validate(self.state.as_ref()) {
+        let code = match Oauth20AuthParams::from(&redirected_uri).validate(Some(expected_state)) {
             Ok(code) => code,
             Err(Oauth20AuthParamsValidationError::Server(params)) => {
                 let err = anyhow!("Authorization error (code {:?})", params.error);
@@ -138,32 +150,13 @@ impl AuthResumeCommand {
         };
 
         let client_secret = account.client_secret.clone().map(Secret::get).transpose()?;
-        let redirect_uri = self
-            .redirect_uri
-            .as_ref()
-            .map(|uri| Cow::Owned(uri.to_string()))
-            .or_else(|| {
-                account
-                    .redirection_endpoint
-                    .as_ref()
-                    .map(|uri| Cow::Owned(uri.to_string()))
-            });
-
-        let pkce_verifier = match self.pkce.as_deref() {
-            None => None,
-            Some(raw) => Some(
-                pkce_code_verifier_parser(raw)
-                    .map_err(|err| anyhow!(err))?,
-            ),
-        };
-
-        let mut client =
-            Oauth20ClientStd::connect(token_endpoint, &account.tls, account.client_id.clone())?;
+        guard::ensure_oauth_endpoint(&token_endpoint)?;
+        let mut client = connect_oauth(&token_endpoint, &account.tls, account.client_id.clone())?;
         client.client_secret = client_secret;
 
         let res = client.request_access_token(Oauth20AccessTokenRequestParams {
             code,
-            redirect_uri,
+            redirect_uri: Some(Cow::Owned(redirect_uri)),
             client_id: account.client_id.as_str().into(),
             client_secret: None,
             pkce_code_verifier: pkce_verifier.as_ref().map(Cow::Borrowed),

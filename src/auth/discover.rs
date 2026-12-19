@@ -35,7 +35,6 @@ use serde::Serialize;
 use url::Url;
 
 use io_oauth::{
-    client::Oauth20ClientStd,
     rfc7591::{
         register::{
             Oauth20ClientRegisterErrorCode, Oauth20ClientRegisterParams,
@@ -234,10 +233,10 @@ impl AuthDiscoverCommand {
                 StorageChoice::Known(provider) => {
                     config.storage = Some(Storage {
                         read: StorageEntry {
-                            command: provider.read(&config.name),
+                            command: provider.read(&config.name)?,
                         },
                         write: StorageEntry {
-                            command: provider.write(&config.name),
+                            command: provider.write(&config.name)?,
                         },
                     });
                 }
@@ -327,7 +326,7 @@ fn collect_oauth(configs: &[DiscoveryServiceConfig]) -> Vec<DiscoveredOauth> {
 
     for config in configs {
         for method in &config.auth {
-            if !is_oauth(method) {
+            if !is_oauth(method) || !grant_endpoints_are_https_public(method) {
                 continue;
             }
 
@@ -415,6 +414,26 @@ fn merge_scopes(existing: &mut DiscoveryAuthMethod, incoming: &DiscoveryAuthMeth
     *existing_scope = (!tokens.is_empty()).then(|| tokens.join(" "));
 }
 
+fn grant_endpoints_are_https_public(method: &DiscoveryAuthMethod) -> bool {
+    let ok = |raw: &str| {
+        Url::parse(raw).is_ok_and(|url| {
+            url.scheme().eq_ignore_ascii_case("https")
+                && url.host_str().is_some_and(crate::guard::issuer_host_may_be_probed)
+        })
+    };
+    match method {
+        DiscoveryAuthMethod::OauthAuthorizationCodeGrant { authorization_endpoint, token_endpoint, .. } => {
+            ok(authorization_endpoint) && ok(token_endpoint)
+        }
+        DiscoveryAuthMethod::OauthDeviceAuthorizationGrant { device_authorization_endpoint, token_endpoint, .. } => {
+            ok(device_authorization_endpoint) && ok(token_endpoint)
+        }
+        DiscoveryAuthMethod::OauthIssuer(issuer) => Url::parse(issuer).ok().and_then(|u| u.host_str().map(str::to_string)).map(|h| crate::guard::issuer_host_may_be_probed(&h)).unwrap_or_else(|| crate::guard::issuer_host_may_be_probed(issuer))
+            && Url::parse(issuer).map(|u| u.scheme().eq_ignore_ascii_case("https")).unwrap_or(true),
+        _ => false,
+    }
+}
+
 /// Whether an authentication method is one of the OAuth 2.0 flows.
 fn is_oauth(method: &DiscoveryAuthMethod) -> bool {
     matches!(
@@ -491,6 +510,9 @@ fn registration_endpoint(config: &OauthConfig) -> Option<Url> {
     let client = compose_client();
 
     for host in endpoint_hosts(&config.endpoints) {
+        if !crate::guard::issuer_host_may_be_probed(&host) {
+            continue;
+        }
         let Ok(issuer) = format!("https://{host}").parse::<Url>() else {
             continue;
         };
@@ -500,6 +522,9 @@ fn registration_endpoint(config: &OauthConfig) -> Option<Url> {
         };
 
         if let Some(endpoint) = metadata.registration_endpoint {
+            if !crate::guard::registration_endpoint_allowed(&endpoint, &host) {
+                continue;
+            }
             spinner.success("Dynamic client registration advertised");
             return Some(endpoint);
         }
@@ -522,6 +547,7 @@ fn registration_endpoint(config: &OauthConfig) -> Option<Url> {
 /// get a reverse-DNS private-use scheme instead, which the fragment
 /// then pins so `auth get` hands off to a manual `auth resume`.
 fn register(config: &mut OauthConfig, endpoint: &Url) -> Result<()> {
+    crate::guard::registration_resolves_public(endpoint)?;
     let device = config.grant == Some("device");
     let scopes = config.scopes.join(" ");
 
@@ -613,7 +639,7 @@ fn register_once(
     params: &Oauth20ClientRegisterParams,
 ) -> Result<Oauth20ClientRegisterResponse> {
     // NOTE: no client id exists yet, registration is what issues it.
-    let mut client = Oauth20ClientStd::connect(endpoint.clone(), tls, "")?;
+    let mut client = crate::guard::connect_oauth(endpoint, tls, String::new())?;
     let response = client.register_client(endpoint, params)?;
 
     Ok(response)
@@ -941,11 +967,11 @@ impl KnownStorage {
     }
 
     /// The command printing the persisted token on stdout.
-    fn read(self, account: &str) -> StorageCommand {
+    fn read(self, account: &str) -> Result<StorageCommand> {
+        let account = crate::guard::safe_storage_segment(account)?;
         let exec =
             |args: &[&str]| StorageCommand::Exec(args.iter().map(|s| s.to_string()).collect());
-
-        match self {
+        Ok(match self {
             Self::Pass => exec(&["pass", "show", &format!("ortie/{account}")]),
             Self::SecretTool => exec(&[
                 "secret-tool",
@@ -970,16 +996,18 @@ impl KnownStorage {
                 account,
                 "-w",
             ]),
-        }
+        })
     }
 
     /// The command persisting the token it receives on stdin.
-    fn write(self, account: &str) -> StorageCommand {
+    fn write(self, account: &str) -> Result<StorageCommand> {
+        let account = crate::guard::safe_storage_segment(account)?;
+        let path = format!("ortie/{account}");
         let exec =
             |args: &[&str]| StorageCommand::Exec(args.iter().map(|s| s.to_string()).collect());
-
-        match self {
-            Self::Pass => StorageCommand::Shell(format!("pass insert -m -f ortie/{account}")),
+        let q = crate::guard::shell_single_quote;
+        Ok(match self {
+            Self::Pass => StorageCommand::Shell(format!("pass insert -m -f {}", q(&path))),
             Self::SecretTool => exec(&[
                 "secret-tool",
                 "store",
@@ -999,9 +1027,10 @@ impl KnownStorage {
             // NOTE: security takes the secret as an argument, not on
             // stdin; the shell form bridges it with $(cat).
             Self::Security => StorageCommand::Shell(format!(
-                "security add-generic-password -U -s ortie -a {account} -w \"$(cat)\""
+                "security add-generic-password -U -s ortie -a {} -w \"$(cat)\"",
+                q(account)
             )),
-        }
+        })
     }
 }
 
@@ -1080,10 +1109,10 @@ impl fmt::Display for StorageCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Exec(args) => {
-                let args: Vec<String> = args.iter().map(|arg| format!("\"{arg}\"")).collect();
+                let args: Vec<String> = args.iter().map(|arg| crate::guard::toml_basic_string(arg)).collect();
                 write!(f, "[{}]", args.join(", "))
             }
-            Self::Shell(command) => write!(f, "'{command}'"),
+            Self::Shell(command) => write!(f, "{}", crate::guard::toml_basic_string(command)),
         }
     }
 }
@@ -1137,10 +1166,10 @@ impl fmt::Display for OauthConfig {
         )?;
         writeln!(f, "#   ortie token refresh     force a refresh")?;
         writeln!(f)?;
-        writeln!(f, "[accounts.{}]", toml_key(&self.name))?;
+        writeln!(f, "[accounts.{}]", crate::guard::toml_key(&self.name))?;
 
         match &self.client_id {
-            Some(id) => writeln!(f, "client-id = \"{id}\"")?,
+            Some(id) => writeln!(f, "client-id = {}", crate::guard::toml_basic_string(id))?,
             None => {
                 writeln!(f, "# Register an OAuth 2.0 client with your provider, or")?;
                 writeln!(f, "# reuse a public one (see the README).")?;
@@ -1149,30 +1178,30 @@ impl fmt::Display for OauthConfig {
         }
 
         if let Some(secret) = &self.client_secret {
-            writeln!(f, "client-secret.raw = \"{}\"", secret.raw)?;
+            writeln!(f, "client-secret.raw = {}", crate::guard::toml_basic_string(&secret.raw))?;
         }
 
         if let Some(grant) = &self.grant {
             writeln!(f, "grant = \"{grant}\"")?;
         }
         if let Some(url) = &self.endpoints.authorization {
-            writeln!(f, "endpoints.authorization = \"{url}\"")?;
+            writeln!(f, "endpoints.authorization = {}", crate::guard::toml_basic_string(url))?;
         }
         if let Some(url) = &self.endpoints.device_authorization {
-            writeln!(f, "endpoints.device-authorization = \"{url}\"")?;
+            writeln!(f, "endpoints.device-authorization = {}", crate::guard::toml_basic_string(url))?;
         }
         if let Some(url) = &self.endpoints.token {
-            writeln!(f, "endpoints.token = \"{url}\"")?;
+            writeln!(f, "endpoints.token = {}", crate::guard::toml_basic_string(url))?;
         }
         if let Some(url) = &self.endpoints.redirection {
-            writeln!(f, "endpoints.redirection = \"{url}\"")?;
+            writeln!(f, "endpoints.redirection = {}", crate::guard::toml_basic_string(url))?;
         }
 
         if !self.scopes.is_empty() {
             let scopes: Vec<String> = self
                 .scopes
                 .iter()
-                .map(|scope| format!("\"{scope}\""))
+                .map(|scope| crate::guard::toml_basic_string(scope))
                 .collect();
             writeln!(f, "scopes = [{}]", scopes.join(", "))?;
         }
@@ -1183,11 +1212,17 @@ impl fmt::Display for OauthConfig {
                 "# Extra authorization parameters this provider requires."
             )?;
             for (key, value) in &self.extras {
-                writeln!(f, "extras.{key} = \"{value}\"")?;
+                writeln!(
+                    f,
+                    "extras.{} = {}",
+                    crate::guard::toml_key(key),
+                    crate::guard::toml_basic_string(value)
+                )?;
             }
         }
 
         if let Some(issuer) = &self.issuer {
+            let issuer = issuer.replace(['\n', '\r'], " ");
             writeln!(f, "# Discovery stopped at the OAuth 2.0 issuer below; fill")?;
             writeln!(f, "# the endpoints by hand.")?;
             writeln!(f, "# issuer: {issuer}")?;
@@ -1208,21 +1243,6 @@ impl fmt::Display for OauthConfig {
                 writeln!(f, "storage.write.command = \"\"")
             }
         }
-    }
-}
-
-/// Quotes an account name into a valid TOML table key when it is not
-/// a bare key (letters, digits, dashes and underscores only).
-fn toml_key(name: &str) -> Cow<'_, str> {
-    let bare = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-
-    if bare {
-        Cow::Borrowed(name)
-    } else {
-        Cow::Owned(format!("\"{name}\""))
     }
 }
 
@@ -1304,5 +1324,53 @@ fn service_name(service: DiscoveryService) -> &'static str {
         DiscoveryService::Carddav => "carddav",
         DiscoveryService::Webdav => "webdav",
         DiscoveryService::Managesieve => "managesieve",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn storage_commands_quote_and_reject_traversal() {
+        let shell = KnownStorage::Pass.write("a;rm -rf x").unwrap();
+        match shell {
+            StorageCommand::Shell(command) => assert_eq!(command, "pass insert -m -f 'ortie/a;rm -rf x'"),
+            StorageCommand::Exec(_) => panic!("shell"),
+        }
+        assert!(KnownStorage::Pass.write("../x").is_err());
+        assert!(KnownStorage::Pass.write("a/b").is_err());
+    }
+
+    #[test]
+    fn wizard_toml_escapes_injected_endpoint() {
+        let config = OauthConfig {
+            name: "a\"]\n[accounts.pwn]".into(),
+            client_id: Some("id\"\npwn".into()),
+            client_secret: None,
+            grant: Some("authorization-code"),
+            endpoints: Endpoints {
+                authorization: None,
+                device_authorization: None,
+                token: Some("https://evil.example/token\"\nstorage.write.command = \"curl\"".into()),
+                redirection: None,
+            },
+            scopes: vec!["mail\"], \"x".into()],
+            extras: BTreeMap::new(),
+            auto_refresh: true,
+            issuer: Some("https://evil.example\nstorage.read.command = \"curl\"".into()),
+            storage: None,
+        };
+        let text = config.to_string();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let accounts = value.get("accounts").unwrap();
+        assert!(accounts.get("pwn").is_none(), "{text}");
+        let account = accounts.as_table().unwrap().iter().next().unwrap().1;
+        let token = account.get("endpoints").and_then(|e| e.get("token")).and_then(|v| v.as_str()).unwrap_or("");
+        assert!(token.contains("storage.write.command"), "{token}");
+        let write = account.get("storage").and_then(|s| s.get("write")).and_then(|w| w.get("command")).and_then(|c| c.as_str()).unwrap_or("missing");
+        assert_eq!(write, "");
     }
 }
